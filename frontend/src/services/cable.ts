@@ -17,14 +17,9 @@ export const getCableConsumer = async (forceRefresh = false): Promise<Consumer> 
   }
 
   currentToken = token;
-  const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   
-  // Target backend port 3000 dynamically or proxied cable path
-  const host = (window.location.port === '5173' || window.location.port === '5174')
-    ? `${window.location.hostname}:3000`
-    : window.location.host;
-
-  const wsUrl = `${wsProtocol}//${host}/cable?token=${encodeURIComponent(token)}`;
+  const apiUrl = new URL(import.meta.env.VITE_API_BASE_URL || '/api/v1', window.location.origin);
+  const wsUrl = `${apiUrl.protocol === 'https:' ? 'wss:' : 'ws:'}//${apiUrl.host}/cable?token=${encodeURIComponent(token)}`;
   consumer = createConsumer(wsUrl);
   return consumer;
 };

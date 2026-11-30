@@ -2,10 +2,10 @@ class ApplicationController < ActionController::API
   private
 
   def authenticate_user!
-    token = request.headers['Authorization']&.split(' ')&.last
+    scheme, token = request.headers['Authorization'].to_s.split(' ', 2)
     
-    if token.present?
-      @current_user = User.find_by(guest_token: token) || User.find_by(id: token) # Or any other auth mechanism
+    if scheme&.casecmp?('Bearer') && token.present?
+      @current_user = User.find_by(is_guest: true, guest_token: token)
     end
 
     unless @current_user

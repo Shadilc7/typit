@@ -11,7 +11,7 @@ module ApplicationCable
     def find_verified_user
       token = request.params[:token]
       if token.present?
-        user = User.find_by(guest_token: token) || User.find_by(id: token)
+        user = User.find_by(is_guest: true, guest_token: token)
         return user if user
       end
       

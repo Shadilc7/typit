@@ -1,8 +1,4 @@
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || (
-  typeof window !== 'undefined' && window.location.port !== '5173' && window.location.port !== '5174'
-    ? `${window.location.origin}/api/v1`
-    : 'http://localhost:3000/api/v1'
-);
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api/v1';
 
 // We store the guest token in sessionStorage so every tab/window gets its own player identity
 const TOKEN_KEY = 'speedcoder_guest_token';
@@ -14,24 +10,26 @@ interface UserProfile {
 }
 
 let cachedUser: UserProfile | null = null;
+let guestTokenRequest: Promise<string> | null = null;
 
 export const api = {
   // --- Auth & User ---
   
   async getGuestToken(): Promise<string> {
-    let token = sessionStorage.getItem(TOKEN_KEY);
+    const token = sessionStorage.getItem(TOKEN_KEY);
     if (token) return token;
-
-    const response = await fetch(`${API_BASE_URL}/guests`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' }
-    });
-    
-    if (!response.ok) throw new Error('Failed to create guest session');
-    
-    const data = await response.json();
-    sessionStorage.setItem(TOKEN_KEY, data.guest_token);
-    return data.guest_token;
+    if (!guestTokenRequest) {
+      guestTokenRequest = (async () => {
+        const response = await fetch(`${API_BASE_URL}/guests`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }
+        });
+        if (!response.ok) throw new Error('Failed to create guest session');
+        const data = await response.json();
+        sessionStorage.setItem(TOKEN_KEY, data.guest_token);
+        return data.guest_token as string;
+      })().finally(() => { guestTokenRequest = null; });
+    }
+    return guestTokenRequest;
   },
 
   // Helper for auth headers
