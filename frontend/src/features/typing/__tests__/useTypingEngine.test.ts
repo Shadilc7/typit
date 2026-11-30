@@ -31,6 +31,35 @@ describe('useTypingEngine', () => {
     });
   });
 
+  it('resumes a saved round with its cursor, unresolved typo and keystroke history', () => {
+    const progressKey = 'test:race:first-round:player';
+    const serverStart = performance.now() - 4000;
+    const first = renderHook(() => useTypingEngine('abc', serverStart, progressKey));
+    for (const key of ['x', 'Backspace', 'a', 'x']) {
+      act(() => first.result.current.handleKeyDown(createKeyEvent(key)));
+    }
+    first.unmount();
+
+    const resumed = renderHook(() => useTypingEngine('abc', serverStart, progressKey));
+    expect(resumed.result.current.currentIndex).toBe(1);
+    expect(resumed.result.current.charStatuses).toEqual(['correct', 'incorrect', 'untyped']);
+    expect(resumed.result.current.typedChars).toEqual(['a', 'x', null]);
+    expect(resumed.result.current.stats).toMatchObject({ totalKeystrokes: 4, correctChars: 1, errorCount: 2 });
+
+    act(() => resumed.result.current.handleKeyDown(createKeyEvent('b')));
+    expect(resumed.result.current.currentIndex).toBe(1);
+    for (const key of ['Backspace', 'b', 'c']) {
+      act(() => resumed.result.current.handleKeyDown(createKeyEvent(key)));
+    }
+    expect(resumed.result.current.isFinished).toBe(true);
+    expect(resumed.result.current.stats).toMatchObject({ totalKeystrokes: 8, correctChars: 3, errorCount: 2 });
+
+    const rematch = renderHook(() => useTypingEngine('abc', serverStart, 'test:race:second-round:player'));
+    expect(rematch.result.current.currentIndex).toBe(0);
+    expect(rematch.result.current.isStarted).toBe(false);
+    sessionStorage.removeItem(progressKey);
+  });
+
   describe('correct typing', () => {
     it('should advance cursor on correct key press', () => {
       const { result } = renderHook(() => useTypingEngine(testSnippet));

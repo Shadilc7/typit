@@ -390,7 +390,7 @@ export function MultiplayerArea({ onExit }: { onExit: () => void }) {
     const isHost = currentUserId === raceState.host.id;
     return (
       <LiveRace
-        key={raceState.round_id}
+        key={`${raceState.round_id}:${currentUserId}`}
         isConnected={isConnected}
         raceState={raceState} 
         subscription={subscriptionRef.current} 
@@ -429,7 +429,8 @@ function LiveRace({
   const serverStart = raceState.started_at
     ? performance.now() + new Date(raceState.started_at).getTime() - Date.now() - (raceState.server_time_offset_ms ?? 0)
     : undefined;
-  const engine = useTypingEngine(raceState.snippet.body, serverStart);
+  const progressKey = currentUserId ? `typit:race-progress:${raceState.round_id}:${currentUserId}` : undefined;
+  const engine = useTypingEngine(raceState.snippet.body, serverStart, progressKey);
   const me = raceState.players.find(p => p.user_id === currentUserId);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   
@@ -509,7 +510,7 @@ function LiveRace({
         pendingTimerRef.current = null;
       }
     };
-  }, [engine.currentIndex, engine.stats.wpm, engine.stats.accuracy, canType, isConnected, me?.finished_at, me?.forfeited, engine.isFinished, subscription, raceState.round_id]);
+  }, [engine.currentIndex, engine.stats.wpm, engine.stats.totalKeystrokes, engine.stats.errorCount, canType, isConnected, me?.finished_at, me?.forfeited, engine.isFinished, subscription, raceState.round_id]);
 
   // Handle final completion
   useEffect(() => {

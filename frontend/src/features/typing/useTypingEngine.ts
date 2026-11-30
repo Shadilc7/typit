@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect } from 'react';
+import { useState, useCallback, useRef, useEffect, useLayoutEffect } from 'react';
 import { sound } from '../../services/sound';
 
 /* ─── Types ─── */
@@ -39,6 +39,35 @@ export interface TypingEngineActions {
 }
 
 export type UseTypingEngineReturn = TypingEngineState & TypingEngineActions;
+
+interface TypingProgress {
+  currentIndex: number;
+  totalKeystrokes: number;
+  errorIndices: number[];
+  incorrectChar: string | null;
+}
+
+function loadProgress(storageKey: string, snippetLength: number): TypingProgress | null {
+  try {
+    const progress: TypingProgress | null = JSON.parse(sessionStorage.getItem(storageKey) ?? 'null');
+    if (!progress) return null;
+    const { currentIndex, totalKeystrokes, errorIndices, incorrectChar } = progress;
+    if (!Number.isInteger(currentIndex) || currentIndex < 0 || currentIndex > snippetLength ||
+        !Number.isSafeInteger(totalKeystrokes) || totalKeystrokes < Math.max(1, currentIndex) ||
+        !Array.isArray(errorIndices) || errorIndices.length > totalKeystrokes - currentIndex ||
+        !errorIndices.every(index => Number.isInteger(index) && index >= 0 && index < snippetLength)) {
+      return null;
+    }
+    if (incorrectChar !== null &&
+        (typeof incorrectChar !== 'string' || incorrectChar.length !== 1 || !errorIndices.includes(currentIndex))) {
+      return null;
+    }
+    return progress;
+  } catch {
+    // A malformed checkpoint or unavailable storage leaves a fresh typing session.
+    return null;
+  }
+}
 
 /* ─── Helper: compute stats ─── */
 function computeStats(
@@ -92,29 +121,59 @@ function computeStats(
 }
 
 /* ─── Hook ─── */
-export function useTypingEngine(initialSnippet: string, serverStartTime?: number): UseTypingEngineReturn {
+export function useTypingEngine(
+  initialSnippet: string, serverStartTime?: number, progressKey?: string
+): UseTypingEngineReturn {
+  const [savedProgress] = useState(() => progressKey ? loadProgress(progressKey, initialSnippet.length) : null);
+  const initialIndex = savedProgress?.currentIndex ?? 0;
+  const initialTotal = savedProgress?.totalKeystrokes ?? 0;
+  const initiallyFinished = savedProgress !== null && initialIndex === initialSnippet.length;
   const [snippet, setSnippet] = useState(initialSnippet);
-  const [currentIndex, setCurrentIndex] = useState(0);
+  const [currentIndex, setCurrentIndex] = useState(initialIndex);
   const [charStatuses, setCharStatuses] = useState<CharStatus[]>(
-    () => new Array(initialSnippet.length).fill('untyped')
+    () => Array.from({ length: initialSnippet.length }, (_, index) => {
+      if (index < initialIndex) return 'correct';
+      return index === initialIndex && savedProgress?.incorrectChar ? 'incorrect' : 'untyped';
+    })
   );
   const [typedChars, setTypedChars] = useState<(string | null)[]>(
-    () => new Array(initialSnippet.length).fill(null)
+    () => Array.from({ length: initialSnippet.length }, (_, index) => {
+      if (index < initialIndex) return initialSnippet[index];
+      return index === initialIndex ? savedProgress?.incorrectChar ?? null : null;
+    })
   );
-  const [isStarted, setIsStarted] = useState(false);
-  const [isFinished, setIsFinished] = useState(false);
+  const [isStarted, setIsStarted] = useState(savedProgress !== null);
+  const [isFinished, setIsFinished] = useState(initiallyFinished);
 
   // Use refs for values that change on every keystroke but shouldn't trigger re-renders
-  const correctCharsRef = useRef(0);
-  const totalKeystrokesRef = useRef(0);
-  const errorIndicesRef = useRef<Set<number>>(new Set());
-  const startTimeRef = useRef<number | null>(null);
-  const endTimeRef = useRef<number | null>(null);
+  const correctCharsRef = useRef(initialIndex);
+  const totalKeystrokesRef = useRef(initialTotal);
+  const errorIndicesRef = useRef(new Set(savedProgress?.errorIndices));
+  const startTimeRef = useRef(savedProgress ? serverStartTime ?? performance.now() : null);
+  const endTimeRef = useRef(initiallyFinished ? performance.now() : null);
 
   // Expose as state for rendering (updated on each keystroke)
   const [stats, setStats] = useState<TypingStats>(() =>
-    computeStats(null, null, 0, 0, new Set())
+    computeStats(startTimeRef.current, endTimeRef.current, initialIndex, initialTotal, errorIndicesRef.current)
   );
+
+  const totalKeystrokes = stats.totalKeystrokes;
+  const incorrectChar = typedChars[currentIndex] ?? null;
+  useLayoutEffect(() => {
+    if (!progressKey) return;
+    try {
+      if (totalKeystrokes === 0) {
+        sessionStorage.removeItem(progressKey);
+        return;
+      }
+      const progress: TypingProgress = {
+        currentIndex, totalKeystrokes, errorIndices: [...errorIndicesRef.current], incorrectChar
+      };
+      sessionStorage.setItem(progressKey, JSON.stringify(progress));
+    } catch {
+      // Typing can continue when storage is blocked or full.
+    }
+  }, [progressKey, currentIndex, totalKeystrokes, incorrectChar]);
 
   const updateStats = useCallback(() => {
     setStats(computeStats(
