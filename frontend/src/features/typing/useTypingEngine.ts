@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useEffect } from 'react';
 import { sound } from '../../services/sound';
 
 /* ─── Types ─── */
@@ -48,7 +48,7 @@ function computeStats(
   totalKeystrokes: number,
   errorIndices: Set<number>,
 ): TypingStats {
-  if (!startTime) {
+  if (startTime === null) {
     return {
       wpm: 0,
       accuracy: 100,
@@ -92,7 +92,7 @@ function computeStats(
 }
 
 /* ─── Hook ─── */
-export function useTypingEngine(initialSnippet: string): UseTypingEngineReturn {
+export function useTypingEngine(initialSnippet: string, serverStartTime?: number): UseTypingEngineReturn {
   const [snippet, setSnippet] = useState(initialSnippet);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [charStatuses, setCharStatuses] = useState<CharStatus[]>(
@@ -126,6 +126,12 @@ export function useTypingEngine(initialSnippet: string): UseTypingEngineReturn {
     ));
   }, []);
 
+  useEffect(() => {
+    if (!isStarted || isFinished) return;
+    const timer = setInterval(updateStats, 100);
+    return () => clearInterval(timer);
+  }, [isStarted, isFinished, updateStats]);
+
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
     // Ignore if finished or if it's a modifier key
     if (isFinished) return;
@@ -147,7 +153,7 @@ export function useTypingEngine(initialSnippet: string): UseTypingEngineReturn {
 
     // Start timer on first keystroke
     if (!isStarted) {
-      startTimeRef.current = performance.now();
+      startTimeRef.current = serverStartTime ?? performance.now();
       setIsStarted(true);
     }
 
@@ -253,7 +259,7 @@ export function useTypingEngine(initialSnippet: string): UseTypingEngineReturn {
     }
 
     updateStats();
-  }, [snippet, currentIndex, isStarted, isFinished, charStatuses, updateStats]);
+  }, [snippet, currentIndex, isStarted, isFinished, charStatuses, updateStats, serverStartTime]);
 
   const reset = useCallback((newSnippet?: string) => {
     const text = newSnippet ?? snippet;

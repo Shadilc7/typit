@@ -1,9 +1,8 @@
 FactoryBot.define do
   factory :snippet do
-    title { "MyString" }
-    language { "MyString" }
+    title { 'Test snippet' }
+    language { 'ruby' }
     difficulty { 1 }
-    char_count { 1 }
-    body { "MyText" }
+    body { 'a' * 100 }
   end
 end

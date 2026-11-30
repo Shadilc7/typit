@@ -20,10 +20,14 @@ type Player = {
   accuracy?: number;
   finished_at: string | null;
   left?: boolean;
+  forfeited?: boolean;
 };
 
 type RaceState = {
   room_code: string;
+  round_id: string;
+  server_time: string;
+  server_time_offset_ms?: number;
   status: 'waiting' | 'countdown' | 'in_progress' | 'finished';
   snippet: any;
   host: { id: string; username: string };
@@ -57,13 +61,22 @@ function normalizeParticipant(p: any, hostId?: string): Player {
     is_host: isHost,
     current_position: Number(p.current_position) || 0,
     wpm: Number(p.wpm) || 0,
+    accuracy: p.accuracy == null ? undefined : Number(p.accuracy),
+    left: Boolean(p.left),
+    forfeited: Boolean(p.forfeited),
     finished_at: p.finished_at || null
   };
 }
 
 export function MultiplayerArea({ onExit }: { onExit: () => void }) {
   const [view, setView] = useState<'lobby' | 'waiting' | 'race'>('lobby');
-  const [joinCode, setJoinCode] = useState('');
+  const [joinCode, setJoinCode] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    return (params.get('room') || params.get('join') || '').toUpperCase();
+  });
+  const [isConnected, setIsConnected] = useState(false);
+  const [isJoining, setIsJoining] = useState(false);
+  const mountedRef = useRef(true);
   const [raceState, setRaceState] = useState<RaceState | null>(null);
   const [error, setError] = useState('');
   
@@ -92,25 +105,17 @@ export function MultiplayerArea({ onExit }: { onExit: () => void }) {
   const handleCreateRoom = async () => {
     try {
       setError('');
+      setIsJoining(true);
       if (!username.trim()) throw new Error("Please enter your name");
-      await api.updateProfile(username.trim());
+      const profile = await api.updateProfile(username.trim());
+      setCurrentUserId(profile.id);
 
       const race = await api.createRace(difficulty || undefined, language || undefined);
-      const hostId = race.host.id;
-      const normalizedPlayers = race.race_participants.map((p: any) => normalizeParticipant(p, hostId));
-
-      setRaceState({
-        room_code: race.room_code,
-        status: race.status,
-        snippet: race.snippet,
-        host: race.host,
-        players: normalizedPlayers
-      });
-      setView('waiting');
-      setupSubscription(race.room_code);
+      applyRaceState(race);
+      await setupSubscription(race.room_code);
     } catch (err: any) {
       setError(err.message || 'Failed to create room');
-    }
+    } finally { setIsJoining(false); }
   };
 
   const handleJoinRoom = async (e: React.FormEvent) => {
@@ -119,127 +124,68 @@ export function MultiplayerArea({ onExit }: { onExit: () => void }) {
     
     try {
       setError('');
+      setIsJoining(true);
       if (!username.trim()) throw new Error("Please enter your name");
-      await api.updateProfile(username.trim());
+      const profile = await api.updateProfile(username.trim());
+      setCurrentUserId(profile.id);
 
       const race = await api.joinRace(joinCode.trim());
-      const hostId = race.host.id;
-      const normalizedPlayers = race.race_participants.map((p: any) => normalizeParticipant(p, hostId));
-
-      setRaceState({
-        room_code: race.room_code,
-        status: race.status,
-        snippet: race.snippet,
-        host: race.host,
-        players: normalizedPlayers
-      });
-      setView('waiting');
-      setupSubscription(race.room_code);
+      applyRaceState(race);
+      await setupSubscription(race.room_code);
     } catch (err: any) {
       setError(err.message || 'Failed to join room');
-    }
+    } finally { setIsJoining(false); }
+  };
+
+  const applyRaceState = (race: RaceState, sentAt?: number) => {
+    const now = Date.now();
+    const sample = new Date(race.server_time).getTime() -
+      (sentAt === undefined ? now : (now + sentAt) / 2);
+    setRaceState(previous => ({
+      ...race,
+      server_time_offset_ms: sentAt === undefined && previous?.room_code === race.room_code
+        ? previous.server_time_offset_ms ?? sample : sample,
+      players: race.players.map(p => normalizeParticipant(p, race.host.id))
+    }));
+    setView(race.status === 'waiting' ? 'waiting' : 'race');
   };
 
   const setupSubscription = async (roomCode: string) => {
-    const consumer = await getCableConsumer(true);
-    
-    if (subscriptionRef.current) {
-      subscriptionRef.current.unsubscribe();
-    }
-
+    const consumer = await getCableConsumer();
+    if (!mountedRef.current) return;
+    subscriptionRef.current?.unsubscribe();
     subscriptionRef.current = consumer.subscriptions.create(
       { channel: 'RaceChannel', room_code: roomCode },
       {
+        connected() {
+          if (!mountedRef.current) return;
+          setIsConnected(true);
+          subscriptionRef.current?.perform('sync_state', { sent_at: Date.now() });
+        },
+        disconnected() {
+          if (!mountedRef.current) return;
+          setIsConnected(false);
+          setNotification('Connection lost. Reconnecting…');
+        },
+        rejected() {
+          if (!mountedRef.current) return;
+          setIsConnected(false);
+          setError('Unable to join this room. It may have started or your reconnect window expired.');
+          setView('lobby');
+        },
         received(data: any) {
-          if (data.action === 'player_joined') {
-            setRaceState(prev => {
-              if (!prev) return prev;
-              const newPlayer = normalizeParticipant(data.participant, prev.host.id);
-              const exists = prev.players.some(p => p.user_id === newPlayer.user_id);
-              if (exists) {
-                return {
-                  ...prev,
-                  players: prev.players.map(p => p.user_id === newPlayer.user_id ? { ...p, ...newPlayer } : p)
-                };
-              }
-              return { ...prev, players: [...prev.players, newPlayer] };
-            });
-          } else if (data.action === 'player_left') {
-            setRaceState(prev => {
-              if (!prev) return prev;
-              if (prev.status === 'waiting') {
-                return { ...prev, players: prev.players.filter(p => p.user_id !== data.user_id) };
-              }
-              return {
-                ...prev,
-                players: prev.players.map(p => 
-                  p.user_id === data.user_id ? { ...p, left: true } : p
-                )
-              };
-            });
-            if (data.username) {
-              setNotification(`⚠️ ${data.username} left the race`);
-            }
-          } else if (data.action === 'race_starting') {
-            setRaceState(prev => {
-              if (!prev) return prev;
-              return { ...prev, status: 'countdown', started_at: data.started_at };
-            });
-            setView('race');
-          } else if (data.action === 'race_restarted') {
-            setRaceState(prev => {
-              if (!prev) return prev;
-              return {
-                ...prev,
-                status: 'countdown',
-                started_at: data.started_at,
-                snippet: data.snippet || prev.snippet,
-                players: prev.players.map(p => ({
-                  ...p,
-                  current_position: 0,
-                  wpm: 0,
-                  finished_at: null,
-                  left: false
-                }))
-              };
-            });
-            setView('race');
-            setNotification('🔄 Rematch starting!');
+          if (!mountedRef.current) return;
+          if (data.action === 'race_state') {
+            applyRaceState(data.race, data.sent_at);
+          } else if (data.action === 'race_error') {
+            setNotification(data.error);
           } else if (data.action === 'progress_updated') {
-            setRaceState(prev => {
-              if (!prev) return prev;
-              return {
-                ...prev,
-                players: prev.players.map(p => 
-                  p.user_id === data.user_id 
-                    ? { 
-                        ...p, 
-                        current_position: Number(data.current_position),
-                        wpm: data.wpm !== undefined ? Number(data.wpm) : p.wpm,
-                        accuracy: data.accuracy !== undefined ? Number(data.accuracy) : p.accuracy
-                      } 
-                    : p
-                )
-              };
-            });
-          } else if (data.action === 'player_finished') {
-            setRaceState(prev => {
-              if (!prev) return prev;
-              return {
-                ...prev,
-                players: prev.players.map(p => 
-                  p.user_id === data.user_id 
-                    ? { 
-                        ...p, 
-                        current_position: data.current_position || prev.snippet.char_count,
-                        wpm: Number(data.wpm), 
-                        accuracy: data.accuracy !== undefined ? Number(data.accuracy) : p.accuracy,
-                        finished_at: data.finished_at || new Date().toISOString() 
-                      } 
-                    : p
-                )
-              };
-            });
+            setRaceState(prev => !prev || data.round_id !== prev.round_id ? prev : ({
+              ...prev,
+              players: prev.players.map(p => p.user_id === data.user_id ? {
+                ...p, current_position: data.current_position, wpm: data.wpm, accuracy: data.accuracy
+              } : p)
+            }));
           }
         }
       }
@@ -293,7 +239,9 @@ export function MultiplayerArea({ onExit }: { onExit: () => void }) {
 
   // Cleanup subscription on unmount
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (subscriptionRef.current) {
         subscriptionRef.current.unsubscribe();
         subscriptionRef.current = null;
@@ -352,7 +300,7 @@ export function MultiplayerArea({ onExit }: { onExit: () => void }) {
                 </select>
               </div>
             </div>
-            <button className={multiplayerStyles.primaryBtn} onClick={handleCreateRoom} style={{ marginTop: 'auto', width: '100%' }}>
+            <button className={multiplayerStyles.primaryBtn} onClick={handleCreateRoom} disabled={isJoining} style={{ marginTop: 'auto', width: '100%' }}>
               Create Private Room
             </button>
           </div>
@@ -371,7 +319,7 @@ export function MultiplayerArea({ onExit }: { onExit: () => void }) {
                 className={multiplayerStyles.input}
               />
             </div>
-            <button type="submit" className={multiplayerStyles.secondaryBtn} style={{ marginTop: 'auto' }}>Join Room</button>
+            <button type="submit" disabled={isJoining} className={multiplayerStyles.secondaryBtn} style={{ marginTop: 'auto' }}>Join Room</button>
           </form>
         </div>
         <button onClick={onExit} className={multiplayerStyles.textBtn}>Back to Main Menu</button>
@@ -425,6 +373,7 @@ export function MultiplayerArea({ onExit }: { onExit: () => void }) {
             <button 
               className={multiplayerStyles.primaryBtn} 
               onClick={handleStartRace}
+              disabled={!isConnected}
             >
               Start Race
             </button>
@@ -440,7 +389,9 @@ export function MultiplayerArea({ onExit }: { onExit: () => void }) {
   if (view === 'race' && raceState) {
     const isHost = currentUserId === raceState.host.id;
     return (
-      <LiveRace 
+      <LiveRace
+        key={raceState.round_id}
+        isConnected={isConnected}
         raceState={raceState} 
         subscription={subscriptionRef.current} 
         currentUserId={currentUserId}
@@ -456,7 +407,8 @@ export function MultiplayerArea({ onExit }: { onExit: () => void }) {
 }
 
 // Sub-component for the live race view
-function LiveRace({ 
+function LiveRace({
+  isConnected,
   raceState, 
   subscription, 
   currentUserId,
@@ -464,7 +416,8 @@ function LiveRace({
   isHost,
   onRematch,
   onExit 
-}: { 
+}: {
+  isConnected: boolean;
   raceState: RaceState; 
   subscription: Subscription | null; 
   currentUserId: string | null;
@@ -473,20 +426,16 @@ function LiveRace({
   onRematch?: () => void;
   onExit: () => void; 
 }) {
-  const engine = useTypingEngine(raceState.snippet.body);
+  const serverStart = raceState.started_at
+    ? performance.now() + new Date(raceState.started_at).getTime() - Date.now() - (raceState.server_time_offset_ms ?? 0)
+    : undefined;
+  const engine = useTypingEngine(raceState.snippet.body, serverStart);
+  const me = raceState.players.find(p => p.user_id === currentUserId);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   
   const [countdown, setCountdown] = useState<number | null>(null);
   const [canType, setCanType] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
-
-  // Reset typing engine on rematch or countdown start
-  useEffect(() => {
-    if (raceState.status === 'countdown') {
-      engine.reset(raceState.snippet.body);
-      setCanType(false);
-    }
-  }, [raceState.snippet.body, raceState.status]);
 
   // Sync countdown with server timestamp
   useEffect(() => {
@@ -494,8 +443,9 @@ function LiveRace({
     
     const targetTime = new Date(raceState.started_at).getTime();
     
+    let frame = 0;
     const tick = () => {
-      const now = Date.now();
+      const now = Date.now() + (raceState.server_time_offset_ms ?? 0);
       const diff = targetTime - now;
       
       if (diff <= 0) {
@@ -511,25 +461,27 @@ function LiveRace({
           }
           return secs;
         });
-        requestAnimationFrame(tick);
+        frame = requestAnimationFrame(tick);
       }
     };
     
     tick();
-  }, [raceState.started_at]);
+    return () => cancelAnimationFrame(frame);
+  }, [raceState.started_at, raceState.server_time_offset_ms]);
 
   // Robust throttled + trailing edge progress update to ActionCable
   const lastUpdateMsRef = useRef<number>(0);
   const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    if (!canType || engine.isFinished) return;
+    if (!canType || !isConnected || engine.isFinished || me?.finished_at || me?.forfeited) return;
 
     const sendProgress = () => {
       subscription?.perform('update_progress', { 
+        round_id: raceState.round_id,
         current_position: engine.currentIndex,
-        wpm: engine.stats.wpm,
-        accuracy: engine.stats.accuracy
+        total_keystrokes: engine.stats.totalKeystrokes,
+        error_count: engine.stats.errorCount
       });
       lastUpdateMsRef.current = Date.now();
     };
@@ -557,22 +509,22 @@ function LiveRace({
         pendingTimerRef.current = null;
       }
     };
-  }, [engine.currentIndex, engine.stats.wpm, engine.stats.accuracy, canType, engine.isFinished, subscription]);
+  }, [engine.currentIndex, engine.stats.wpm, engine.stats.accuracy, canType, isConnected, me?.finished_at, me?.forfeited, engine.isFinished, subscription, raceState.round_id]);
 
   // Handle final completion
   useEffect(() => {
-    if (engine.isFinished) {
+    if (engine.isFinished && isConnected && !me?.finished_at && !me?.forfeited) {
       subscription?.perform('finish_race', {
+        round_id: raceState.round_id,
         total_keystrokes: engine.stats.totalKeystrokes,
         correct_chars: engine.stats.correctChars,
-        error_count: engine.stats.errorCount,
-        time_taken_seconds: engine.stats.elapsedSeconds
+        error_count: engine.stats.errorCount
       });
     }
-  }, [engine.isFinished, subscription, engine.stats]);
+  }, [engine.isFinished, isConnected, me?.finished_at, me?.forfeited, subscription, engine.stats, raceState.round_id]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (!canType) {
+    if (!canType || !isConnected || me?.finished_at || me?.forfeited || raceState.status === 'finished') {
       e.preventDefault();
       return;
     }
@@ -590,10 +542,10 @@ function LiveRace({
       user_id: p.user_id,
       username: p.username,
       isCurrentUser: isMe,
-      currentPosition: isMe ? engine.currentIndex : p.current_position,
+      currentPosition: isMe && !p.finished_at && !p.forfeited ? engine.currentIndex : p.current_position,
       totalLength: raceState.snippet.char_count,
-      wpm: isMe ? engine.stats.wpm : p.wpm,
-      accuracy: isMe ? engine.stats.accuracy : undefined,
+      wpm: isMe && !p.finished_at && !p.forfeited ? engine.stats.wpm : p.wpm,
+      accuracy: isMe && !p.finished_at && !p.forfeited ? engine.stats.accuracy : p.accuracy,
       finishedAt: p.finished_at,
       left: p.left,
       color: CAR_COLORS[index % CAR_COLORS.length]
@@ -618,13 +570,13 @@ function LiveRace({
       <RaceTrack players={trackPlayers} />
 
       {/* Final Multiplayer Scoreboard & Podium once player finishes */}
-      {(engine.isFinished || raceState.status === 'finished') && (
+      {(me?.finished_at || me?.forfeited || raceState.status === 'finished') && (
         <MultiplayerScoreboard
           players={trackPlayers}
           totalLength={raceState.snippet.char_count}
           currentUserId={currentUserId}
           isHost={isHost}
-          onRematch={onRematch}
+          onRematch={raceState.status === 'finished' && isConnected ? onRematch : undefined}
           onExit={onExit}
         />
       )}
@@ -659,7 +611,8 @@ function LiveRace({
           autoCorrect="off"
           autoCapitalize="off"
           spellCheck={false}
-          disabled={!canType}
+          aria-label="Type the race snippet"
+          disabled={!canType || !isConnected || Boolean(me?.finished_at) || me?.forfeited || raceState.status === 'finished'}
         />
       </div>
       

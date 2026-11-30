@@ -15,6 +15,7 @@ Rails.application.routes.draw do
       
       # Typing Results
       resources :typing_results, only: [:create]
+      resources :typing_attempts, only: [:create]
       
       # Leaderboard
       get 'leaderboard', to: 'leaderboards#index'

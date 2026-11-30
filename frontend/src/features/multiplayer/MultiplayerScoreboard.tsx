@@ -32,13 +32,12 @@ export function MultiplayerScoreboard({
   onRematch,
   onExit
 }: MultiplayerScoreboardProps) {
-  // Sort players by correct words descending (primary winner metric)
+  // Completed placements remain fixed when a finisher disconnects.
   const sortedPlayers = sortMultiplayerPlayers(players);
 
   const currentUser = players.find(p => p.user_id === currentUserId);
-  const winner = sortedPlayers[0];
-  const second = sortedPlayers[1];
-  const third = sortedPlayers[2];
+  const finishers = sortedPlayers.filter(p => p.finishedAt);
+  const [winner, second, third] = finishers;
 
   return (
     <div className={styles.overlay}>
@@ -54,7 +53,7 @@ export function MultiplayerScoreboard({
         </div>
 
         {/* Podium for Top 3 */}
-        {sortedPlayers.length >= 1 && (
+        {finishers.length >= 1 && (
           <div className={styles.podiumContainer}>
             {/* 2nd Place */}
             {second ? (
@@ -111,7 +110,7 @@ export function MultiplayerScoreboard({
                   ? Math.min(100, Math.round((player.currentPosition / totalLength) * 100))
                   : 0;
 
-                const isWinner = index === 0;
+                const isWinner = player.user_id === winner?.user_id;
 
                 return (
                   <tr
@@ -153,10 +152,10 @@ export function MultiplayerScoreboard({
                       <span className={styles.wpmNum}>{Math.round(player.wpm)}</span> <span className={styles.wpmLabel}>WPM</span>
                     </td>
                     <td className={styles.statusCell}>
-                      {player.left ? (
-                        <span className={styles.statusLeft}>LEFT RACE</span>
-                      ) : player.finishedAt ? (
+                      {player.finishedAt ? (
                         <span className={styles.statusFinished}>FINISHED</span>
+                      ) : player.left ? (
+                        <span className={styles.statusLeft}>LEFT RACE</span>
                       ) : (
                         <span className={styles.statusTyping}>TYPING...</span>
                       )}

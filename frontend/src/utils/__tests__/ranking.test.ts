@@ -92,4 +92,16 @@ describe('Option 1 Strict Correction Mode Ranking System', () => {
       expect(sorted[1].id).toBe('1');
     });
   });
+  it('preserves a completed winner after they disconnect', () => {
+    const winner = { id: 'winner', currentPosition: 100, wpm: 80, finishedAt: '2026-11-30T12:00:00Z', left: true };
+    const runner = { id: 'runner', currentPosition: 90, wpm: 100, finishedAt: null, left: false };
+    expect(sortMultiplayerPlayers([runner, winner])[0].id).toBe('winner');
+  });
+
+  it('preserves finish order when the first finisher has left', () => {
+    const first = { id: 'first', currentPosition: 100, wpm: 80, finishedAt: '2026-11-30T12:00:00Z', left: true };
+    const second = { id: 'second', currentPosition: 100, wpm: 70, finishedAt: '2026-11-30T12:00:01Z', left: false };
+    expect(sortMultiplayerPlayers([second, first]).map(p => p.id)).toEqual(['first', 'second']);
+  });
+
 });

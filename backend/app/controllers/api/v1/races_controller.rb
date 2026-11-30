@@ -18,14 +18,15 @@ class Api::V1::RacesController < ApplicationController
       status: 'waiting'
     )
 
-    if race.save
-      # Automatically add the host as a participant
+    Race.transaction do
+      race.save!
       race.race_participants.create!(user: current_user)
-      
-      render json: render_race(race), status: :created
-    else
-      render json: { errors: race.errors.full_messages }, status: :unprocessable_entity
     end
+    render json: render_race(race), status: :created
+  rescue ActiveRecord::RecordInvalid => e
+    render json: { errors: e.record.errors.full_messages }, status: :unprocessable_entity
+  rescue ActiveRecord::RecordNotUnique
+    render json: { error: 'Room code collision, please retry' }, status: :conflict
   end
 
   def show
@@ -33,18 +34,15 @@ class Api::V1::RacesController < ApplicationController
   end
 
   def join
-    # Prevent joining if not in waiting status
-    unless @race.status == 'waiting'
-      return render json: { error: 'Race has already started or finished' }, status: :unprocessable_entity
-    end
-
-    participant = @race.race_participants.find_or_initialize_by(user: current_user)
-    
-    if participant.save
-      # In a real ActionCable flow, we'll also broadcast that someone joined.
+    @race.with_lock do
+      participant = @race.race_participants.find_by(user: current_user)
+      unless participant && !participant.forfeited_at?
+        unless @race.status == 'waiting'
+          return render json: { error: 'Race has already started or finished' }, status: :unprocessable_entity
+        end
+        @race.race_participants.create!(user: current_user)
+      end
       render json: render_race(@race)
-    else
-      render json: { errors: participant.errors.full_messages }, status: :unprocessable_entity
     end
   end
 
@@ -57,14 +55,6 @@ class Api::V1::RacesController < ApplicationController
   end
 
   def render_race(race)
-    race.as_json(
-      include: {
-        snippet: { only: [:title, :language, :difficulty, :char_count, :body] },
-        host: { only: [:username, :id] },
-        race_participants: {
-          include: { user: { only: [:username, :id] } }
-        }
-      }
-    )
+    race.state_payload
   end
 end

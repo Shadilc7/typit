@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.0].define(version: 2026_07_11_075312) do
+ActiveRecord::Schema[8.0].define(version: 2026_11_30_000000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
   enable_extension "pgcrypto"
@@ -22,8 +22,13 @@ ActiveRecord::Schema[8.0].define(version: 2026_07_11_075312) do
     t.float "wpm"
     t.float "accuracy"
     t.datetime "finished_at"
+    t.string "connection_id"
+    t.datetime "disconnected_at"
+    t.datetime "forfeited_at"
+    t.datetime "last_progress_at"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.index ["race_id", "user_id"], name: "index_race_participants_on_race_id_and_user_id", unique: true
     t.index ["race_id"], name: "index_race_participants_on_race_id"
     t.index ["user_id"], name: "index_race_participants_on_user_id"
   end
@@ -34,10 +39,11 @@ ActiveRecord::Schema[8.0].define(version: 2026_07_11_075312) do
     t.uuid "snippet_id", null: false
     t.uuid "host_id", null: false
     t.datetime "started_at"
+    t.uuid "round_id", default: -> { "gen_random_uuid()" }, null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
     t.index ["host_id"], name: "index_races_on_host_id"
-    t.index ["room_code"], name: "index_races_on_room_code"
+    t.index ["room_code"], name: "index_races_on_room_code", unique: true
     t.index ["snippet_id"], name: "index_races_on_snippet_id"
   end
 
@@ -52,6 +58,17 @@ ActiveRecord::Schema[8.0].define(version: 2026_07_11_075312) do
     t.index ["language"], name: "index_snippets_on_language"
   end
 
+  create_table "typing_attempts", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+    t.uuid "user_id", null: false
+    t.uuid "snippet_id", null: false
+    t.datetime "started_at", null: false
+    t.datetime "finished_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["snippet_id"], name: "index_typing_attempts_on_snippet_id"
+    t.index ["user_id"], name: "index_typing_attempts_on_user_id"
+  end
+
   create_table "typing_results", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
     t.uuid "user_id", null: false
     t.uuid "snippet_id", null: false
@@ -62,9 +79,11 @@ ActiveRecord::Schema[8.0].define(version: 2026_07_11_075312) do
     t.integer "correct_chars"
     t.integer "error_count"
     t.float "time_taken_seconds"
+    t.uuid "typing_attempt_id"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
     t.index ["snippet_id"], name: "index_typing_results_on_snippet_id"
+    t.index ["typing_attempt_id"], name: "index_typing_results_on_typing_attempt_id", unique: true
     t.index ["user_id"], name: "index_typing_results_on_user_id"
   end
 
@@ -89,6 +108,9 @@ ActiveRecord::Schema[8.0].define(version: 2026_07_11_075312) do
   add_foreign_key "race_participants", "users"
   add_foreign_key "races", "snippets"
   add_foreign_key "races", "users", column: "host_id"
+  add_foreign_key "typing_attempts", "snippets"
+  add_foreign_key "typing_attempts", "users"
   add_foreign_key "typing_results", "snippets"
+  add_foreign_key "typing_results", "typing_attempts"
   add_foreign_key "typing_results", "users"
 end

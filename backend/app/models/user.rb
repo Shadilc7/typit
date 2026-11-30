@@ -5,9 +5,10 @@ class User < ApplicationRecord
          :recoverable, :rememberable, :validatable
 
   has_many :typing_results, dependent: :destroy
+  has_many :typing_attempts, dependent: :destroy
 
   validates :username, presence: true
-  validates :username, uniqueness: true, unless: :is_guest?, allow_nil: true
+  validates :username, uniqueness: true, allow_nil: true
   validates :guest_token, uniqueness: true, allow_nil: true
 
   before_validation :generate_guest_token, if: :is_guest?

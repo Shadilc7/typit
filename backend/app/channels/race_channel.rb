@@ -1,167 +1,158 @@
 class RaceChannel < ApplicationCable::Channel
-  def subscribed
-    @room_code = params[:room_code]
-    return reject unless @room_code.present?
+  PROGRESS_INTERVAL = 0.15
+  DISCONNECT_GRACE = 15.seconds
 
-    @race = Race.find_by(room_code: @room_code)
+  def subscribed
+    @race = Race.find_by(room_code: params[:room_code].to_s.upcase)
     return reject unless @race
 
-    stream_from "race_#{@room_code}"
+    accepted = false
+    @race.with_lock do
+      participant = @race.race_participants.find_by(user: current_user)
+      # Only waiting rooms admit new players. Existing players may reconnect.
+      if @race.status == 'waiting'
+        participant ||= @race.race_participants.create!(user: current_user)
+      end
+      if participant&.disconnected_at && !participant.finished_at? &&
+          participant.disconnected_at <= Time.current - DISCONNECT_GRACE
+        participant.update!(forfeited_at: Time.current)
+        @race.finish_if_complete!
+        @race.broadcast_state!
+      end
+      next unless participant && !participant.forfeited_at?
 
-    # Add user to race if not already there
-    participant = @race.race_participants.find_or_create_by!(user: current_user)
+      @connection_id = SecureRandom.uuid
+      participant.update!(connection_id: @connection_id, disconnected_at: nil)
+      @race.transfer_host_if_needed!
+      accepted = true
+    end
+    return reject unless accepted
 
-    # Broadcast player joined
-    ActionCable.server.broadcast("race_#{@room_code}", {
-      action: 'player_joined',
-      participant: {
-        id: participant.id,
-        user_id: current_user.id,
-        username: current_user.username,
-        is_host: @race.host_id == current_user.id,
-        current_position: participant.current_position || 0,
-        wpm: participant.wpm || 0,
-        finished_at: participant.finished_at
-      }
-    })
+    stream_from "race_#{@race.room_code}"
+    @race.with_lock do
+      transmit({ action: 'race_state', race: @race.state_payload })
+      @race.broadcast_state!
+    end
+  end
+
+  def sync_state(data)
+    return unless @connection_id
+    now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    return if @last_state_sync && now - @last_state_sync < 1
+    @last_state_sync = now
+    @race.with_lock do
+      transmit({ action: 'race_state', race: @race.state_payload, sent_at: data['sent_at'] })
+    end
   end
 
   def unsubscribed
-    if @race
-      @race.reload rescue nil
-      username = current_user&.username || 'A player'
+    return unless @race && @connection_id
+    @race.with_lock do
+      participant = @race.race_participants.find_by(user: current_user, connection_id: @connection_id)
+      next unless participant
 
-      if @race&.status == 'waiting'
-        @race.race_participants.find_by(user: current_user)&.destroy
+      if @race.status == 'waiting'
+        participant.destroy!
+        @race.update!(status: 'finished') unless @race.race_participants.exists?
+      else
+        participant.update!(disconnected_at: Time.current)
+        unless participant.finished_at? || participant.forfeited_at?
+          RaceDisconnectJob.set(wait: DISCONNECT_GRACE).perform_later(@race.id, participant.id, @connection_id, @race.round_id)
+        end
       end
-
-      ActionCable.server.broadcast("race_#{@room_code}", {
-        action: 'player_left',
-        user_id: current_user&.id,
-        username: username
-      })
+      @race.transfer_host_if_needed!
+      @race.broadcast_state!
     end
   end
 
   def start_race
-    return unless @race.host_id == current_user.id
-    return unless @race.status == 'waiting'
-
-    # Start countdown. Synchronized start time is 5 seconds from now.
-    started_at = Time.current + 5.seconds
-    @race.update!(status: 'countdown', started_at: started_at)
-
-    ActionCable.server.broadcast("race_#{@room_code}", {
-      action: 'race_starting',
-      started_at: started_at.iso8601
-    })
-
-    # Use Rails executor to handle background thread safely
-    race_id = @race.id
-    Thread.new do
-      Rails.application.executor.wrap do
-        sleep 5
-        race = Race.find_by(id: race_id)
-        race&.update(status: 'in_progress') if race&.status == 'countdown'
-      end
-    end
+    start_round(rematch: false)
   end
 
   def rematch
-    return unless @race.host_id == current_user.id
-
-    new_snippet = Snippet.order("RANDOM()").first || @race.snippet
-    started_at = Time.current + 5.seconds
-
-    @race.update!(
-      snippet: new_snippet,
-      status: 'countdown',
-      started_at: started_at
-    )
-    @race.race_participants.update_all(current_position: 0, wpm: 0, finished_at: nil)
-
-    snippet_json = {
-      title: new_snippet.title,
-      language: new_snippet.language,
-      difficulty: new_snippet.difficulty,
-      char_count: new_snippet.char_count,
-      body: new_snippet.body
-    }
-
-    ActionCable.server.broadcast("race_#{@room_code}", {
-      action: 'race_restarted',
-      started_at: started_at.iso8601,
-      snippet: snippet_json
-    })
-
-    race_id = @race.id
-    Thread.new do
-      Rails.application.executor.wrap do
-        sleep 5
-        race = Race.find_by(id: race_id)
-        race&.update(status: 'in_progress') if race&.status == 'countdown'
-      end
-    end
+    start_round(rematch: true)
   end
 
   def update_progress(data)
-    @race.reload rescue nil
-    return unless @race && (%w[in_progress countdown].include?(@race.status))
+    # Reject excess messages before acquiring a database connection/row lock.
+    now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    return if @last_progress && now - @last_progress < PROGRESS_INTERVAL
+    @last_progress = now
+    return unless @connection_id
 
-    participant = @race.race_participants.find_by(user: current_user)
-    return unless participant
+    @race.with_lock do
+      next unless active_round?(data)
+      participant = current_participant
+      next unless participant && !participant.finished_at? && !participant.forfeited_at?
+      next if participant.last_progress_at && Time.current - participant.last_progress_at < PROGRESS_INTERVAL
 
-    new_pos = data['current_position'].to_i
-    wpm = data['wpm'] ? data['wpm'].to_f : participant.wpm
-    accuracy = data['accuracy'] ? data['accuracy'].to_f : participant.accuracy
+      position, total, errors = data.values_at('current_position', 'total_keystrokes', 'error_count')
+      next unless [position, total, errors].all? { |v| v.is_a?(Integer) && v >= 0 }
+      elapsed = Time.current - @race.started_at
+      next unless position <= @race.snippet.char_count && total >= position && errors <= total - position
+      wpm = position * 12.0 / elapsed
+      next unless wpm.finite? && wpm <= WpmValidationService::MAX_WPM
 
-    participant.update!(current_position: new_pos, wpm: wpm, accuracy: accuracy)
-
-    ActionCable.server.broadcast("race_#{@room_code}", {
-      action: 'progress_updated',
-      user_id: current_user.id,
-      current_position: new_pos,
-      wpm: wpm,
-      accuracy: accuracy
-    })
+      participant.update!(current_position: position, wpm: wpm.round(1),
+        accuracy: total.positive? ? (position * 100.0 / total).round(1) : 100,
+        last_progress_at: Time.current)
+      ActionCable.server.broadcast("race_#{@race.room_code}", {
+        action: 'progress_updated', round_id: @race.round_id, user_id: current_user.id,
+        current_position: position, wpm: participant.wpm, accuracy: participant.accuracy
+      })
+    end
   end
 
   def finish_race(data)
-    participant = @race.race_participants.find_by(user: current_user)
-    return unless participant
+    return unless @connection_id
+    @race.with_lock do
+      next unless active_round?(data)
+      participant = current_participant
+      next unless participant && !participant.finished_at? && !participant.forfeited_at?
 
-    # Re-validate WPM server-side
-    temp_result = TypingResult.new(
-      snippet: @race.snippet,
-      user: current_user,
-      total_keystrokes: data['total_keystrokes'],
-      correct_chars: data['correct_chars'],
-      error_count: data['error_count'],
-      time_taken_seconds: data['time_taken_seconds']
-    )
-    
-    WpmValidationService.new(temp_result).validate!
+      finished_at = Time.current
+      result = TypingResult.new(snippet: @race.snippet, user: current_user,
+        total_keystrokes: data['total_keystrokes'], correct_chars: data['correct_chars'], error_count: data['error_count'])
+      WpmValidationService.new(result, started_at: @race.started_at, finished_at: finished_at).validate!
+      participant.update!(current_position: @race.snippet.char_count, wpm: result.wpm,
+        accuracy: result.accuracy, finished_at: finished_at)
+      @race.finish_if_complete!
+      @race.broadcast_state!
+    end
+  rescue WpmValidationService::InvalidResult => e
+    transmit({ action: 'race_error', error: e.message })
+  end
 
-    participant.update!(
-      current_position: @race.snippet.char_count,
-      wpm: temp_result.wpm,
-      accuracy: temp_result.accuracy,
-      finished_at: Time.current
-    )
+  protected :subscribed, :unsubscribed
 
-    ActionCable.server.broadcast("race_#{@room_code}", {
-      action: 'player_finished',
-      user_id: current_user.id,
-      current_position: @race.snippet.char_count,
-      wpm: temp_result.wpm,
-      accuracy: temp_result.accuracy,
-      finished_at: Time.current.iso8601
-    })
+  private
 
-    # If all players are finished, mark race as finished
-    if @race.race_participants.where(finished_at: nil).empty?
-      @race.update(status: 'finished')
+  def current_participant
+    @race.race_participants.find_by(user: current_user, connection_id: @connection_id, disconnected_at: nil)
+  end
+
+  def active_round?(data)
+    data['round_id'] == @race.round_id && %w[countdown in_progress].include?(@race.status) &&
+      @race.started_at && Time.current > @race.started_at
+  end
+
+  def start_round(rematch:)
+    return unless @connection_id
+    @race.with_lock do
+      next unless @race.host_id == current_user.id && current_participant
+      next unless @race.status == (rematch ? 'finished' : 'waiting')
+
+      # Disconnected/forfeited players do not block the next round.
+      @race.race_participants.where(connection_id: nil).destroy_all
+      @race.race_participants.where.not(disconnected_at: nil).destroy_all
+      @race.race_participants.where.not(forfeited_at: nil).destroy_all
+      next unless @race.race_participants.exists?
+
+      snippet = rematch ? (Snippet.order('RANDOM()').first || @race.snippet) : @race.snippet
+      @race.update!(snippet: snippet, status: 'countdown', started_at: Time.current + 5.seconds, round_id: SecureRandom.uuid)
+      @race.race_participants.update_all(current_position: 0, wpm: 0, accuracy: nil, finished_at: nil, last_progress_at: nil)
+      RaceStartJob.set(wait_until: @race.started_at).perform_later(@race.id, @race.round_id)
+      @race.broadcast_state!
     end
   end
 end
-

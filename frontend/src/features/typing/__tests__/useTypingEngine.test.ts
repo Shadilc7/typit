@@ -284,4 +284,21 @@ describe('useTypingEngine', () => {
       expect(result.current.charStatuses.length).toBe(5);
     });
   });
+  it('keeps elapsed time and pace moving while the typist pauses', () => {
+    vi.useFakeTimers();
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    try {
+      const { result, unmount } = renderHook(() => useTypingEngine('abcdef'));
+      act(() => result.current.handleKeyDown(createKeyEvent('a')));
+      clock.mockReturnValue(3000);
+      act(() => vi.advanceTimersByTime(2000));
+      expect(result.current.stats.elapsedSeconds).toBe(2);
+      expect(result.current.stats.wpm).toBe(6);
+      unmount();
+    } finally {
+      clock.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
 });

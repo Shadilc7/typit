@@ -20,16 +20,16 @@ export interface PlayerRankable {
 
 export function sortMultiplayerPlayers<T extends PlayerRankable>(players: T[]): T[] {
   return [...players].sort((a, b) => {
-    // 1. Left players go to the bottom
-    if (a.left && !b.left) return 1;
-    if (!a.left && b.left) return -1;
-
     // 2. Primary Winner Rule: Finished players rank by earliest finish time
     if (a.finishedAt && b.finishedAt) {
       return new Date(a.finishedAt).getTime() - new Date(b.finishedAt).getTime();
     }
     if (a.finishedAt) return -1;
     if (b.finishedAt) return 1;
+
+    // 1. Left players go to the bottom
+    if (a.left && !b.left) return 1;
+    if (!a.left && b.left) return -1;
 
     // 3. Active players rank by furthest progress (currentPosition)
     const posA = a.currentPosition || 0;

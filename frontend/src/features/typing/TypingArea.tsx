@@ -35,6 +35,10 @@ export function TypingArea() {
   const [snippet, setSnippet] = useState<Snippet | null>(null);
   const [selectedLanguage, setSelectedLanguage] = useState<string>('');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const attemptRef = useRef<Promise<string> | null>(null);
+  const fetchSequenceRef = useRef(0);
 
   // Target Bot Pace state (default Off)
   const [targetBotPace, setTargetBotPace] = useState<TargetBotPace>(() => {
@@ -58,15 +62,20 @@ export function TypingArea() {
   }, []);
 
   const fetchNewSnippet = async (lang?: string) => {
+    const sequence = ++fetchSequenceRef.current;
     setLoading(true);
+    setLoadError('');
+    setSaveError('');
     try {
-      const newSnippet = await api.getRandomSnippet(lang);
+      const [newSnippet] = await Promise.all([api.getRandomSnippet(lang), api.getGuestToken()]);
+      if (sequence !== fetchSequenceRef.current) return;
+      attemptRef.current = null;
       setSnippet(newSnippet);
       engine.reset(newSnippet.body);
     } catch (error) {
-      console.error("Failed to load snippet:", error);
+      if (sequence === fetchSequenceRef.current) setLoadError(error instanceof Error ? error.message : 'Failed to load snippet');
     } finally {
-      setLoading(false);
+      if (sequence === fetchSequenceRef.current) setLoading(false);
     }
   };
 
@@ -79,6 +88,9 @@ export function TypingArea() {
       body: customText.trim(),
       char_count: customText.trim().length
     };
+    fetchSequenceRef.current++;
+    attemptRef.current = null;
+    setSaveError('');
     setSnippet(customSnippet);
     engine.reset(customSnippet.body);
     setShowCustomModal(false);
@@ -92,19 +104,18 @@ export function TypingArea() {
     setTimeout(() => inputRef.current?.focus(), 50);
   };
 
-  // Save result when finished
+  // A shared promise ties the final submission to this server-recorded attempt.
   useEffect(() => {
-    if (engine.isFinished && snippet?.id) {
-      api.saveResult({
-        snippet_id: snippet.id,
-        raw_wpm: engine.stats.wpm,
+    if (engine.isFinished && attemptRef.current) {
+      const attempt = attemptRef.current;
+      attempt.then(typing_attempt_id => api.saveResult({
+        typing_attempt_id,
         total_keystrokes: engine.stats.totalKeystrokes,
         correct_chars: engine.stats.correctChars,
-        error_count: engine.stats.errorCount,
-        time_taken_seconds: engine.stats.elapsedSeconds
-      }).catch(err => console.error("Failed to save result:", err));
+        error_count: engine.stats.errorCount
+      })).catch(err => setSaveError(err.message || 'Failed to save result'));
     }
-  }, [engine.isFinished, snippet, engine.stats]);
+  }, [engine.isFinished, engine.stats]);
 
   // Focus the hidden input on mount and when snippet changes
   useEffect(() => {
@@ -124,8 +135,15 @@ export function TypingArea() {
     if (e.key !== 'F5' && e.key !== 'F12' && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
     }
+    if (!engine.isStarted && snippet?.id && !attemptRef.current &&
+        !e.ctrlKey && !e.metaKey && !e.altKey &&
+        (e.key.length === 1 || ['Enter', 'Tab', 'Backspace'].includes(e.key))) {
+      attemptRef.current = api.startTypingAttempt(snippet.id);
+      // Attach a handler immediately, including for attempts abandoned before finishing.
+      attemptRef.current.catch(err => setSaveError(err.message || 'Failed to start attempt'));
+    }
     engine.handleKeyDown(e);
-  }, [engine]);
+  }, [engine, snippet]);
 
   // Prevent paste unless custom modal is open
   const handlePaste = useCallback((e: React.ClipboardEvent) => {
@@ -152,6 +170,13 @@ export function TypingArea() {
   }, []);
 
   const [isFocused, setIsFocused] = useState(false);
+
+  if (loadError && !loading) {
+    return <div className={styles.container} role="alert">
+      <p>{loadError}</p>
+      <button onClick={handlePlayAgain} className={styles.newSnippetBtn}>Retry</button>
+    </div>;
+  }
 
   if (loading || !snippet) {
     return <div className={styles.container}><div style={{textAlign: 'center', padding: '2rem'}}>Loading snippet...</div></div>;
@@ -190,6 +215,7 @@ export function TypingArea() {
 
   return (
     <div className={styles.container} id="typing-area">
+      {saveError && <p role="alert">Result could not be saved: {saveError}</p>}
       {/* Header with snippet info and language filter */}
       <div className={styles.header}>
         <div className={styles.snippetInfo}>
@@ -344,6 +370,7 @@ export function TypingArea() {
       {engine.isFinished && (
         <ResultsScreen
           stats={engine.stats}
+          saveError={saveError}
           snippetLength={snippet.body.length}
           language={snippet.language}
           onPlayAgain={handlePlayAgain}

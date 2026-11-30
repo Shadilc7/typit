@@ -7,6 +7,7 @@ interface ResultsScreenProps {
   language: string;
   onPlayAgain: () => void;
   actionLabel?: string;
+  saveError?: string;
 }
 
 /**
@@ -19,6 +20,7 @@ export function ResultsScreen({
   language,
   onPlayAgain,
   actionLabel = "New Snippet",
+  saveError,
 }: ResultsScreenProps) {
   const grade = getGrade(stats.wpm, stats.accuracy);
 
@@ -32,6 +34,8 @@ export function ResultsScreen({
         </div>
 
         <h2 className={styles.title}>Race Complete!</h2>
+
+        {saveError && <p role="alert" className={styles.saveError}>Result could not be saved: {saveError}</p>}
 
         {/* Main stats */}
         <div className={styles.mainStats}>

@@ -81,13 +81,20 @@ export const api = {
 
   // --- Typing Results ---
 
+  async startTypingAttempt(snippetId: string): Promise<string> {
+    const response = await fetch(`${API_BASE_URL}/typing_attempts`, {
+      method: 'POST', headers: await this.getAuthHeaders(),
+      body: JSON.stringify({ snippet_id: snippetId })
+    });
+    if (!response.ok) throw new Error('Failed to start typing attempt');
+    return (await response.json()).id;
+  },
+
   async saveResult(result: {
-    snippet_id: string;
-    raw_wpm: number;
+    typing_attempt_id: string;
     total_keystrokes: number;
     correct_chars: number;
     error_count: number;
-    time_taken_seconds: number;
   }) {
     const headers = await this.getAuthHeaders();
     const response = await fetch(`${API_BASE_URL}/typing_results`, {
@@ -96,7 +103,10 @@ export const api = {
       body: JSON.stringify({ typing_result: result })
     });
     
-    if (!response.ok) throw new Error('Failed to save result');
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || 'Failed to save result');
+    }
     return response.json();
   },
 
